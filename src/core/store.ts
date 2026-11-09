@@ -373,11 +373,39 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * What the stores of one process share about logins that can't be saved: their last entries and
+ * the checks running for them. OpenCode runs the plugin copy of every folder in one process and
+ * loads a copy again on reloads; without this, a new copy has nothing to show and waits out the
+ * file's last check of a login another copy already shows.
+ */
+type ProcessMemory = {
+  entries: Map<string, Entry>;
+  inFlight: Map<string, Promise<void>>;
+};
+
+const PROCESS_MEMORY = Symbol.for("@slkiser/opencode-quota/store-memory/v1");
+
+function processMemory(): ProcessMemory {
+  const holder = globalThis as Record<symbol, unknown>;
+  const existing = holder[PROCESS_MEMORY] as ProcessMemory | undefined;
+  if (existing) return existing;
+  const memory: ProcessMemory = { entries: new Map(), inFlight: new Map() };
+  holder[PROCESS_MEMORY] = memory;
+  return memory;
+}
+
+/** Forgets what the stores of this process share, as a restarted process would. */
+export function __resetProcessMemoryForTests(): void {
+  delete (globalThis as Record<symbol, unknown>)[PROCESS_MEMORY];
+}
+
 export function createQuotaStore(deps: QuotaStoreDeps): QuotaStore {
   const now = deps.now ?? Date.now;
   const log = deps.log ?? ((message: string) => console.warn(`[opencode-quota] ${message}`));
   const timeouts = deps.timeouts ?? { readMs: READ_TIMEOUT_MS, fetchMs: FETCH_TIMEOUT_MS };
   const entries = new Map<string, Entry>();
+  const shared = processMemory();
   /**
    * By provider id, the last check of a login that can't be saved, as the file had it at the
    * start. It stands in for this process's own check of such a login until there is one.
@@ -458,6 +486,28 @@ export function createQuotaStore(deps: QuotaStoreDeps): QuotaStore {
   function endFileWaits(): void {
     fileWaitsEnded = true;
     lastChecksFromFile.clear();
+  }
+
+  /**
+   * The entry of `where`. A login that can't be saved may have a newer one from another store of
+   * this process (another folder's plugin copy, or the copy before a reload).
+   */
+  function entryOf(where: ResolvedKey): Entry | undefined {
+    const ours = entries.get(where.key);
+    if (where.persist) return ours;
+    const theirs = shared.entries.get(where.key);
+    if (!ours || !theirs) return ours ?? theirs;
+    return (theirs.checkedAtMs ?? 0) > (ours.checkedAtMs ?? 0) ? theirs : ours;
+  }
+
+  /** Tells the views that show `key`'s rows for `providerId` about them. */
+  function tellViews(providerId: string, key: string): void {
+    // Providers with the same identity share new rows across scopes; each view still reads
+    // its own keys for providers whose credential source differs.
+    forgetInactiveSessions();
+    for (const view of views.values()) {
+      if (view.keys.get(providerId)?.key === key) emit(view);
+    }
   }
 
   /** `lastChecksFromFile` of a provider whose login can't be saved; none for one that can. */
@@ -576,8 +626,9 @@ export function createQuotaStore(deps: QuotaStoreDeps): QuotaStore {
     const current = isCurrent(operation);
     const resetNotices: ResetNotice[] = [];
     const providers = operation.source.providers.map((provider): ProviderSnapshot => {
-      const key = current ? operation.keys.get(provider.id)?.key : undefined;
-      const entry = key === undefined ? undefined : entries.get(key);
+      const where = current ? operation.keys.get(provider.id) : undefined;
+      const key = where?.key;
+      const entry = where === undefined ? undefined : entryOf(where);
       for (const notice of entry?.notices ?? []) {
         if (nowMs - notice.atMs <= RESET_NOTICE_KEEP_MS) resetNotices.push(notice);
       }
@@ -641,7 +692,7 @@ export function createQuotaStore(deps: QuotaStoreDeps): QuotaStore {
 
   function record(provider: StoreProvider, where: ResolvedKey, result: ProviderFetch): void {
     const nowMs = now();
-    const previous = entries.get(where.key);
+    const previous = entryOf(where);
     const fresh = loginRows(result);
     const gotRows = fresh.length > 0;
     // An answer of nothing replaces the last rows, as an answer with rows does.
@@ -666,7 +717,7 @@ export function createQuotaStore(deps: QuotaStoreDeps): QuotaStore {
       ...(error === undefined ? {} : { error }),
       checkedAtMs: nowMs,
     });
-    entries.set(where.key, {
+    const entry: Entry = {
       providerId: provider.id,
       persist: where.persist,
       rows,
@@ -685,8 +736,13 @@ export function createQuotaStore(deps: QuotaStoreDeps): QuotaStore {
       resetSeenAtMs: replacesRows
         ? resetSeenTimes(previous, rows, nowMs)
         : (previous?.resetSeenAtMs ?? {}),
-    });
-    if (!where.persist) lastChecksFromFile.delete(provider.id);
+    };
+    entries.set(where.key, entry);
+    if (!where.persist) {
+      // Every store of this process shows it at once; none of it reaches the file.
+      shared.entries.set(where.key, entry);
+      lastChecksFromFile.delete(provider.id);
+    }
     persist();
   }
 
@@ -712,10 +768,13 @@ export function createQuotaStore(deps: QuotaStoreDeps): QuotaStore {
     const where = operation.keys.get(provider.id);
     if (!where) return;
     const minIntervalMs = provider.minIntervalMs ?? operation.source.minIntervalMs;
-    // A login that can't be saved has no entry after a restart: the file's last check of its
-    // provider waits instead, so a plugin reload asks no sooner than the last process would.
-    const last = lastCheckOf(entries.get(where.key)) ?? fileLastCheck(provider.id, where);
-    if (!isDue(last, reason, minIntervalMs, now())) return;
+    const own = lastCheckOf(entryOf(where));
+    // A login that can't be saved has no entry in a new process: the file's last check of its
+    // provider stands in, so a restart asks no sooner than the last process would. With nothing
+    // to show, a poll asks as soon as a turn would; failures and a retry time still wait in full.
+    const last = own ?? fileLastCheck(provider.id, where);
+    const dueAs = own === undefined && reason === "poll" ? "turn" : reason;
+    if (!isDue(last, dueAs, minIntervalMs, now())) return;
     const result = await fetchProvider(provider, where.key);
     // A fetch is stored only under the account it read. A login change (new generation) or
     // another account now (same generation) drops its answer.
@@ -729,12 +788,7 @@ export function createQuotaStore(deps: QuotaStoreDeps): QuotaStore {
       return;
     }
     record(provider, where, result);
-    // Providers with the same identity share new rows across scopes; each view still reads
-    // its own keys for providers whose credential source differs.
-    forgetInactiveSessions();
-    for (const view of views.values()) {
-      if (view.keys.get(provider.id)?.key === where.key) emit(view);
-    }
+    tellViews(provider.id, where.key);
   }
 
   function refreshProvider(
@@ -745,14 +799,32 @@ export function createQuotaStore(deps: QuotaStoreDeps): QuotaStore {
     // A stale operation never joins or starts a refresh: one of the new generation would join
     // its run, which fetches nothing.
     if (disposed || !isCurrent(operation)) return Promise.resolve();
-    const key = operation.keys.get(provider.id)?.key;
-    if (key === undefined) return Promise.resolve();
+    const where = operation.keys.get(provider.id);
+    if (where === undefined) return Promise.resolve();
+    const { key } = where;
     const running = inFlight.get(key);
     if (running) return running;
+    // Another store of this process is checking this memory-only login: wait for its answer
+    // and show it, rather than asking the provider a second time.
+    const elsewhere = where.persist ? undefined : shared.inFlight.get(key);
+    if (elsewhere) {
+      const joined: Promise<void> = elsewhere
+        .catch(() => {})
+        .then(() => {
+          if (isCurrent(operation)) tellViews(provider.id, key);
+        })
+        .finally(() => {
+          if (inFlight.get(key) === joined) inFlight.delete(key);
+        });
+      inFlight.set(key, joined);
+      return joined;
+    }
     const run: Promise<void> = refreshProviderNow(operation, provider, reason).finally(() => {
       if (inFlight.get(key) === run) inFlight.delete(key);
+      if (shared.inFlight.get(key) === run) shared.inFlight.delete(key);
     });
     inFlight.set(key, run);
+    if (!where.persist) shared.inFlight.set(key, run);
     return run;
   }
 
@@ -804,6 +876,10 @@ export function createQuotaStore(deps: QuotaStoreDeps): QuotaStore {
   function supersede(reason: RefreshReason, failure: string): void {
     forgetInactiveSessions();
     generation += 1;
+    // Checks of the old generation store nothing: no store of the process may wait for them.
+    for (const [key, run] of inFlight) {
+      if (shared.inFlight.get(key) === run) shared.inFlight.delete(key);
+    }
     inFlight.clear();
     const targets: Array<{ model?: SessionModel; sessionID?: string }> = views.size
       ? [...views.values()]
@@ -873,6 +949,10 @@ export function createQuotaStore(deps: QuotaStoreDeps): QuotaStore {
       for (const [key, entry] of entries) {
         if (!entry.persist) entries.delete(key);
       }
+      // Logins are the process's: the other stores must not show the old login's rows either,
+      // nor wait for a check that started before the change.
+      shared.entries.clear();
+      shared.inFlight.clear();
       // The new login is checked at once, not after the wait of a login before it.
       endFileWaits();
       supersede("poll", "quota refresh after a login change failed");

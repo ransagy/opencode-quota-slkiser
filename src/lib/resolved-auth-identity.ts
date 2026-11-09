@@ -132,10 +132,26 @@ async function writeTemporaryIdentityKey(path: string, key: Buffer): Promise<voi
   }
 }
 
+/**
+ * The memory-only key, one per process. OpenCode runs the plugin copy of every folder in one
+ * process and loads a copy again on reloads, so a key per copy would make each copy see another
+ * identity for the same login, and none could use the rows another copy already fetched.
+ */
+const PROCESS_IDENTITY_KEY = Symbol.for("@slkiser/opencode-quota/memory-identity-key/v1");
+
+function processIdentityKey(): Buffer {
+  const holder = globalThis as Record<symbol, unknown>;
+  const existing = holder[PROCESS_IDENTITY_KEY];
+  if (Buffer.isBuffer(existing) && existing.length === RESOLVED_AUTH_KEY_BYTES) return existing;
+  const key = randomBytes(RESOLVED_AUTH_KEY_BYTES);
+  holder[PROCESS_IDENTITY_KEY] = key;
+  return key;
+}
+
 async function createOrReadIdentityKey(): Promise<Buffer | null> {
   // Where the key file can't be protected, a random key held in memory keeps identities stable
-  // while this plugin instance runs. It is never written to disk.
-  if (!canProtectIdentityStorage()) return randomBytes(RESOLVED_AUTH_KEY_BYTES);
+  // while this process runs, across plugin copies and reloads. It is never written to disk.
+  if (!canProtectIdentityStorage()) return processIdentityKey();
 
   const path = getResolvedAuthIdentityKeyPath();
   const directory = join(getOpencodeRuntimeDirs().stateDir, RESOLVED_AUTH_KEY_DIRNAME);
@@ -249,6 +265,8 @@ export async function loginListIdentity(
   return keyedIdentity(["logins", providerId, members]);
 }
 
-export function __resetResolvedAuthIdentityForTests(): void {
+/** Forgets this copy's key; with `process`, also the memory-only key of the process. */
+export function __resetResolvedAuthIdentityForTests(options: { process?: boolean } = {}): void {
   identityKeyPromise = null;
+  if (options.process) delete (globalThis as Record<symbol, unknown>)[PROCESS_IDENTITY_KEY];
 }

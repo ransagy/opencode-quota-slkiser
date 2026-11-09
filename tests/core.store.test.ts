@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import { writeSavedState } from "../src/core/persist.js";
 import {
+  __resetProcessMemoryForTests,
   createQuotaStore,
   type ProviderFetch,
   type ProviderIdentity,
@@ -114,6 +115,8 @@ describe("quota store", () => {
   }
 
   beforeEach(async () => {
+    // Each test starts as a new process: no store shares memory-only rows with an earlier one.
+    __resetProcessMemoryForTests();
     dir = await mkdtemp(join(tmpdir(), "opencode-quota-store-"));
     file = join(dir, "state", "snapshot-v6.json");
     clock = START_MS;
@@ -508,6 +511,7 @@ describe("quota store", () => {
       copilot: { checkedAtMs: START_MS, failures: 1, retryAtMs: START_MS + 10 * MINUTE },
     });
 
+    __resetProcessMemoryForTests();
     const second = fakeProvider();
     second.signInAs("settings-only", false);
     const store = makeStore([second.provider], MINUTE);
@@ -594,6 +598,106 @@ describe("quota store", () => {
     clock += 2 * MINUTE;
     await makeStore([third.provider], MINUTE).refresh({ reason: "poll" });
     expect(third.fetch).not.toHaveBeenCalled();
+  });
+
+  it("shows a memory-only login's rows to every store of the process without asking again", async () => {
+    const first = fakeProvider();
+    first.signInAs("settings-only", false);
+    await makeStore([first.provider]).refresh({ reason: "poll" });
+    expect(first.fetch).toHaveBeenCalledOnce();
+
+    // Another folder's plugin copy, or the copy after a reload, in the same process.
+    const second = fakeProvider();
+    second.signInAs("settings-only", false);
+    clock += 10 * SECOND;
+    const snapshot = await makeStore([second.provider]).snapshot();
+    expect(only(snapshot).rows).toEqual([row("allowance", 50)]);
+    expect(only(snapshot).checkedAtMs).toBe(START_MS);
+    expect(second.fetch).not.toHaveBeenCalled();
+    // Still nothing of it in the file.
+    expect((await savedFile()).entries).toEqual({});
+  });
+
+  it("asks once for a memory-only login when stores of the process start together", async () => {
+    const pending = deferred<ProviderFetch>();
+    const first = fakeProvider();
+    first.signInAs("settings-only", false);
+    first.fetch.mockReturnValueOnce(pending.promise);
+    const second = fakeProvider();
+    second.signInAs("settings-only", false);
+    const a = makeStore([first.provider]);
+    const b = makeStore([second.provider]);
+    const listener = vi.fn();
+    b.subscribe(listener);
+
+    await a.snapshot();
+    expect(only(await b.snapshot()).rows).toEqual([]);
+    expect(first.fetch).toHaveBeenCalledOnce();
+    pending.resolve(ok([row("allowance", 30)]));
+    // The store that waited shows the answer as soon as it comes.
+    await vi.waitFor(() =>
+      expect(only(listener.mock.lastCall?.[0]).rows).toEqual([row("allowance", 30)]),
+    );
+    expect(second.fetch).not.toHaveBeenCalled();
+  });
+
+  it("asks for a memory-only login as soon as a turn would in a new process with nothing to show", async () => {
+    const first = fakeProvider();
+    first.signInAs("settings-only", false);
+    await makeStore([first.provider]).refresh({ reason: "poll" });
+
+    // OpenCode restarted: only the file's last check is left.
+    __resetProcessMemoryForTests();
+    const second = fakeProvider();
+    second.signInAs("settings-only", false);
+    const store = makeStore([second.provider]);
+    clock += 29 * SECOND;
+    expect(only(await store.snapshot()).rows).toEqual([]);
+    await store.refresh({ reason: "poll" });
+    expect(second.fetch).not.toHaveBeenCalled();
+
+    clock += SECOND;
+    expect(only(await store.refresh({ reason: "poll" })).rows).toEqual([row("allowance", 50)]);
+    expect(second.fetch).toHaveBeenCalledOnce();
+    // Once it has rows, polls keep the full interval again.
+    clock += MINUTE;
+    await store.refresh({ reason: "poll" });
+    expect(second.fetch).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a new process waiting out the file's backoff and retry time", async () => {
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(
+      file,
+      JSON.stringify({
+        version: 2,
+        entries: {},
+        lastChecks: {
+          copilot: { checkedAtMs: START_MS, failures: 2 },
+          anthropic: { checkedAtMs: START_MS, failures: 1, retryAtMs: START_MS + 10 * MINUTE },
+        },
+      }),
+    );
+    const copilot = fakeProvider("copilot");
+    copilot.signInAs("settings-only", false);
+    const anthropic = fakeProvider("anthropic");
+    anthropic.signInAs("settings-only", false);
+    const store = makeStore([copilot.provider, anthropic.provider]);
+
+    // Two failures back off for 2 minutes; the rate limit asked for 10.
+    clock += 2 * MINUTE - SECOND;
+    await store.refresh({ reason: "poll" });
+    expect(copilot.fetch).not.toHaveBeenCalled();
+    expect(anthropic.fetch).not.toHaveBeenCalled();
+
+    clock += SECOND;
+    await store.refresh({ reason: "poll" });
+    expect(copilot.fetch).toHaveBeenCalledOnce();
+    expect(anthropic.fetch).not.toHaveBeenCalled();
+
+    clock += 8 * MINUTE;
+    await store.refresh({ reason: "poll" });
+    expect(anthropic.fetch).toHaveBeenCalledOnce();
   });
 
   it("waits for another process's snapshot write and keeps what it saved", async () => {

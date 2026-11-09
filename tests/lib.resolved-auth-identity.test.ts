@@ -9,9 +9,12 @@ const TEST_SYMLINK_TARGET = `${TEST_RUNTIME_ROOT}-symlink-target`;
 const RESOLVED_AUTH_IDENTITY_PATTERN = /^rai1_[A-Za-z0-9_-]{43}$/u;
 const POSIX_IDENTITY_STORAGE = process.platform !== "win32" && typeof process.getuid === "function";
 const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+/** Where the memory-only key of the process lives; each test starts as a new process. */
+const PROCESS_IDENTITY_KEY = Symbol.for("@slkiser/opencode-quota/memory-identity-key/v1");
 
 describe("resolved-auth identity", () => {
   beforeEach(async () => {
+    delete (globalThis as Record<symbol, unknown>)[PROCESS_IDENTITY_KEY];
     vi.resetModules();
     await Promise.all([
       rm(TEST_RUNTIME_ROOT, { recursive: true, force: true }),
@@ -195,7 +198,7 @@ describe("resolved-auth identity", () => {
     ).toBe(true);
   });
 
-  it("keys identities in memory only on Windows, stable until a reload", async () => {
+  it("keys identities in memory only on Windows, stable across reloads until the process ends", async () => {
     Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
     const derive = (module: typeof import("../src/lib/resolved-auth-identity.js")) =>
       module.deriveResolvedAuthIdentity({
@@ -213,12 +216,19 @@ describe("resolved-auth identity", () => {
       { code: "ENOENT" },
     );
 
-    // A reload loads the module afresh with another key.
+    // A reload, or another folder's plugin copy, loads the module afresh in the same process:
+    // it keeps the process's key, so the same login keeps its identity.
     vi.resetModules();
     const reloaded = await import("../src/lib/resolved-auth-identity.js");
-    const afterReload = await derive(reloaded);
-    expect(afterReload).toMatch(RESOLVED_AUTH_IDENTITY_PATTERN);
-    expect(afterReload).not.toBe(first);
+    expect(await derive(reloaded)).toBe(first);
+
+    // A new process has another key.
+    reloaded.__resetResolvedAuthIdentityForTests({ process: true });
+    vi.resetModules();
+    const restarted = await import("../src/lib/resolved-auth-identity.js");
+    const afterRestart = await derive(restarted);
+    expect(afterRestart).toMatch(RESOLVED_AUTH_IDENTITY_PATTERN);
+    expect(afterRestart).not.toBe(first);
   });
 
   it.runIf(POSIX_IDENTITY_STORAGE)(

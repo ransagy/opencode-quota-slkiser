@@ -2,7 +2,8 @@
  * OpenCode loads the plugin again many times an hour: every module starts afresh and a new store
  * reads the snapshot file the last one wrote. Through the real Claude provider, a temp
  * `opencode.db` and fake HTTP, the new instance sends no usage request before the last check's
- * wait has passed, also when the login can't be saved (as on Windows).
+ * wait has passed, also when the login can't be saved (as on Windows). A reload stays in its
+ * process and shows what it knows there; a restarted process has only the file.
  */
 
 import { join } from "node:path";
@@ -110,6 +111,17 @@ async function startInstance() {
   return store;
 }
 
+/** OpenCode restarted: nothing of the last process's memory is left, only the snapshot file. */
+async function restartProcess() {
+  for (const name of [
+    "@slkiser/opencode-quota/store-memory/v1",
+    "@slkiser/opencode-quota/memory-identity-key/v1",
+  ]) {
+    delete (globalThis as Record<symbol, unknown>)[Symbol.for(name)];
+  }
+  (await import("../src/lib/anthropic.js")).clearAnthropicDiagnosticsCacheForTests();
+}
+
 /** A new instance's first snapshot and poll, as the TUI asks after a reload. */
 async function reloadAndPoll() {
   const store = await startInstance();
@@ -137,8 +149,9 @@ describe.each([
       vi.setSystemTime(START_MS + MINUTE - SECOND);
       const { store, snapshot } = await reloadAndPoll();
       expect(usageRequests()).toBe(1);
-      // Only a saved login's rows are shown again; others wait for the next check.
-      expect(snapshot.providers[0]?.rows.length).toBe(saved ? 2 : 0);
+      // A saved login's rows come back from the file; a memory-only login's from the process the
+      // reload stays in.
+      expect(snapshot.providers[0]?.rows.length).toBe(2);
 
       vi.setSystemTime(START_MS + MINUTE);
       await store.refresh({ reason: "poll" });
@@ -197,4 +210,69 @@ describe.each([
       expect(usageRequests()).toBe(5);
     },
   );
+});
+
+describe("after a restart, with a login that can't be saved (as on Windows)", () => {
+  beforeEach(() => {
+    withoutIdentityStorage();
+  });
+
+  it("asks as soon as a turn would instead of showing nothing for the whole interval", async () => {
+    usageReply = usage;
+    const first = await startInstance();
+    await first.refresh({ reason: "poll" });
+    await first.dispose();
+    expect(usageRequests()).toBe(1);
+
+    await restartProcess();
+    vi.setSystemTime(START_MS + 29 * SECOND);
+    const { store, snapshot } = await reloadAndPoll();
+    expect(usageRequests()).toBe(1);
+    expect(snapshot.providers[0]?.rows.length).toBe(0);
+
+    vi.setSystemTime(START_MS + 30 * SECOND);
+    const checked = await store.refresh({ reason: "poll" });
+    expect(usageRequests()).toBe(2);
+    expect(checked.providers[0]?.rows.length).toBe(2);
+  });
+
+  it("still waits out the Retry-After of a rate limit", async () => {
+    usageReply = () => rateLimited(240);
+    const first = await startInstance();
+    await first.refresh({ reason: "poll" });
+    await first.dispose();
+    expect(usageRequests()).toBe(1);
+
+    await restartProcess();
+    vi.setSystemTime(START_MS + 4 * MINUTE - SECOND);
+    const { store } = await reloadAndPoll();
+    expect(usageRequests()).toBe(1);
+
+    usageReply = usage;
+    vi.setSystemTime(START_MS + 4 * MINUTE);
+    const recovered = await store.refresh({ reason: "poll" });
+    expect(usageRequests()).toBe(2);
+    expect(recovered.providers[0]?.rows.length).toBe(2);
+  });
+
+  it("still waits out the error backoff after failures in a row", async () => {
+    usageReply = () => new Response("down", { status: 503 });
+    const first = await startInstance();
+    await first.refresh({ reason: "poll" });
+    vi.setSystemTime(START_MS + MINUTE);
+    await first.refresh({ reason: "poll" });
+    vi.setSystemTime(START_MS + 3 * MINUTE);
+    await first.refresh({ reason: "poll" });
+    await first.dispose();
+    expect(usageRequests()).toBe(3);
+
+    // Three failures in a row wait 4 minutes from the last one.
+    await restartProcess();
+    vi.setSystemTime(START_MS + 7 * MINUTE - SECOND);
+    const { store } = await reloadAndPoll();
+    expect(usageRequests()).toBe(3);
+    vi.setSystemTime(START_MS + 7 * MINUTE);
+    await store.refresh({ reason: "poll" });
+    expect(usageRequests()).toBe(4);
+  });
 });

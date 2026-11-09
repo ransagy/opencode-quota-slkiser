@@ -81,6 +81,15 @@ afterEach(async () => {
     // best effort; tests that don't load pricing module should still clean up
   }
 
+  // The quota store and the memory-only identity key keep state per process, across module
+  // reloads; each test starts as a new process.
+  for (const name of [
+    "@slkiser/opencode-quota/store-memory/v1",
+    "@slkiser/opencode-quota/memory-identity-key/v1",
+  ]) {
+    delete (globalThis as Record<symbol, unknown>)[Symbol.for(name)];
+  }
+
   vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
