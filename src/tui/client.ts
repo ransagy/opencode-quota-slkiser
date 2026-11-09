@@ -4,14 +4,15 @@
  * shows, `refresh` after a turn), applies every `changed` event, and asks again every minute
  * in case an event was missed. Nothing reaches OpenCode until a surface shows or a turn ends.
  *
- * Answers can arrive out of order. The newest snapshot per credential source wins; a snapshot
- * from another server (a new `serverId`: OpenCode restarted it) always wins, as its revisions
- * start over, and from then on the old server's answers are ignored. A session's model follows
- * its newest revision; its token totals come from the latest call about it.
+ * Each folder's server plugin has its own `serverId`, and OpenCode's TUI asks the folder of the
+ * session it shows, so one TUI hears several servers. Revisions count per server: an answer is
+ * newer than another of its server by revision, and newer than another server's when it is the
+ * newest its own server sent. A new `serverId` for a folder means OpenCode restarted that
+ * folder's server: from then on the old one's answers are ignored, and what it said is dropped.
+ * A session's model follows its newest answer; its token totals come from the latest call about it.
  *
- * Every TUI on a shared background service hears the `changed` events of every folder, and each
- * folder's server plugin has its own `serverId`. So a TUI takes only the events of its own
- * folder (`ownFolderEvents`); another folder's would look like a restart and retire its server.
+ * Every TUI on a shared background service hears the `changed` events of every folder, so a TUI
+ * takes only the events of the folder it shows (`ownFolderEvents`).
  */
 import { createSignal } from "solid-js";
 import type { QuotaSnapshot } from "../core/types.js";
@@ -115,6 +116,9 @@ type SessionPart = Pick<
 
 type SessionRead = { atMs: number };
 
+/** Where a piece of a snapshot came from: revisions compare only within one server. */
+type Heard = { serverId: string; revision: number };
+
 export type QuotaClient = {
   /** The latest snapshot with what is known about `sessionID`; undefined before the first answer. */
   snapshot(sessionID?: string): QuotaSnapshot | undefined;
@@ -186,11 +190,16 @@ export function createQuotaClient(
   /** Numbers every call; session token totals come only from a later call than the last one. */
   let calls = 0;
   const sessionCalls = new Map<string, number>();
-  const sessionRevisions = new Map<string, number>();
+  /** The server and revision each session's model fields came from. */
+  const sessionRevisions = new Map<string, Heard>();
   /** Least recently read first, including reads in the same millisecond. */
   const sessionReads = new Map<string, SessionRead>();
-  /** Servers this client moved away from; their answers are ignored. */
+  /** Servers that a restart of their folder's server replaced; their answers are ignored. */
   const retiredServers = new Set<string>();
+  /** The server that last answered for each folder ("" for answers that name no folder). */
+  const folderServers = new Map<string, string>();
+  /** The highest revision heard from each server. */
+  const newestRevisions = new Map<string, number>();
   /** Bumped when the TUI stops: answers to calls made before then are dropped. */
   let mount = 0;
   /** Snapshot calls on their way, by session ("" for none), with their call numbers. */
@@ -231,10 +240,33 @@ export function createQuotaClient(
     return read;
   }
 
-  /** `call` numbers the request a session's part came from. */
+  /** A folder's server restarted: drop what the old one said, and ignore it from now on. */
+  function retire(serverId: string): void {
+    retiredServers.add(serverId);
+    newestRevisions.delete(serverId);
+    for (const [folder, server] of folderServers) {
+      if (server === serverId) folderServers.delete(folder);
+    }
+    for (const [sessionID, heard] of sessionRevisions) {
+      if (heard.serverId === serverId) sessionRevisions.delete(sessionID);
+    }
+    if (Object.values(sources()).some((source) => source.serverId === serverId)) {
+      setSources((all) =>
+        Object.fromEntries(
+          Object.entries(all).filter(([, source]) => source.serverId !== serverId),
+        ),
+      );
+    }
+  }
+
+  /**
+   * `call` numbers the request a session's part came from. `folder` is the folder the call asked,
+   * or the one an event names ("" for none).
+   */
   function apply(
     snapshot: QuotaSnapshot,
     session?: { id?: string; call: number; notices?: boolean; read?: SessionRead },
+    folder = "",
   ): void {
     forgetInactiveSessions();
     const {
@@ -245,19 +277,21 @@ export function createQuotaClient(
       ...shared
     } = snapshot;
     if (retiredServers.has(shared.serverId)) return;
-    // An answer that left before a newer snapshot arrived must not undo it.
-    const current = latest();
-    if (current && current.serverId !== shared.serverId) {
-      retiredServers.add(current.serverId);
-      setSources({});
-      sessionRevisions.clear();
-    }
-    if (!current || current.serverId !== shared.serverId || current.revision < shared.revision) {
-      setLatest(shared);
-    }
+    // Another server for the same folder: OpenCode restarted it, and its revisions start over.
+    // Another folder's server is not a restart; both keep answering.
+    const before = folderServers.get(folder);
+    if (before !== undefined && before !== shared.serverId) retire(before);
+    folderServers.set(folder, shared.serverId);
+    const heard = newestRevisions.get(shared.serverId);
+    const newestOfItsServer = heard === undefined || heard < shared.revision;
+    if (newestOfItsServer) newestRevisions.set(shared.serverId, shared.revision);
+    // An answer that left before a newer snapshot of its server arrived must not undo it.
+    const newerThan = (other: Heard | undefined): boolean =>
+      !other ||
+      (other.serverId === shared.serverId ? other.revision < shared.revision : newestOfItsServer);
+    if (newerThan(latest())) setLatest(shared);
     const scope = shared.sourceScope ?? "";
-    const previous = sources()[scope];
-    if (!previous || previous.revision < shared.revision) {
+    if (newerThan(sources()[scope])) {
       setSources((all) => ({ ...all, [scope]: shared }));
     }
     if (session && !session.id) setDefaultScope(scope);
@@ -266,9 +300,11 @@ export function createQuotaClient(
     const read = sessionID ? sessionReads.get(sessionID) : undefined;
     if (sessionID && read && (!session || session.read === read)) {
       const newerCall = session && session.call > (sessionCalls.get(sessionID) ?? 0);
-      const newerModel = shared.revision > (sessionRevisions.get(sessionID) ?? 0);
+      const newerModel = newerThan(sessionRevisions.get(sessionID));
       if (newerCall) sessionCalls.set(sessionID, session.call);
-      if (newerModel) sessionRevisions.set(sessionID, shared.revision);
+      if (newerModel) {
+        sessionRevisions.set(sessionID, { serverId: shared.serverId, revision: shared.revision });
+      }
       setSessions((all) => ({
         ...all,
         [sessionID]: {
@@ -303,7 +339,7 @@ export function createQuotaClient(
         (event) => {
           if (signal.aborted) return;
           if (host.acceptsEventFrom && !host.acceptsEventFrom(event.location)) return;
-          apply(event.data.snapshot);
+          apply(event.data.snapshot, undefined, event.location?.directory ?? "");
         },
         { signal },
       );
@@ -324,15 +360,18 @@ export function createQuotaClient(
     loading.set(key, call);
     subscribe();
     let request: Promise<QuotaRpcSnapshotOutput>;
+    let folder = "";
     try {
-      request = rpc().snapshot(sessionID ? { sessionID } : {}, quotaCallOptions(host));
+      const options = quotaCallOptions(host);
+      folder = options.location?.directory ?? "";
+      request = rpc().snapshot(sessionID ? { sessionID } : {}, options);
     } catch (error) {
       // A client without the RPC, or no folder to name: fail like a rejected call.
       request = Promise.reject(error);
     }
     request
       .then((output) => {
-        if (at === mount) apply(output.snapshot, { id: sessionID, call, read });
+        if (at === mount) apply(output.snapshot, { id: sessionID, call, read }, folder);
       })
       .catch((error) => {
         if (at === mount && host.client === client) onFailure(error);
@@ -421,9 +460,14 @@ export function createQuotaClient(
       try {
         const input: QuotaRpcRefreshInput = sessionID ? { reason, sessionID } : { reason };
         subscribe();
-        const output = await rpc().refresh(input, quotaCallOptions(host));
+        const options = quotaCallOptions(host);
+        const output = await rpc().refresh(input, options);
         if (at !== mount) return undefined;
-        apply(output.snapshot, { id: sessionID, call, notices: true, read });
+        apply(
+          output.snapshot,
+          { id: sessionID, call, notices: true, read },
+          options.location?.directory ?? "",
+        );
         return snapshot(sessionID);
       } catch (error) {
         if (at === mount && host.client === client) onFailure(error);
