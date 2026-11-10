@@ -358,6 +358,12 @@ export function createQuotaClient(
     const at = mount;
     const client = host.client;
     loading.set(key, call);
+    // A call that outlives its time limit without settling (OpenCode has kept one open for an
+    // hour) no longer holds the session's place: the next poll asks again. An answer it still
+    // brings is ordered like any other.
+    const release = setTimeout(() => {
+      if (loading.get(key) === call) loading.delete(key);
+    }, RPC_TIMEOUT_MS);
     subscribe();
     let request: Promise<QuotaRpcSnapshotOutput>;
     let folder = "";
@@ -378,6 +384,7 @@ export function createQuotaClient(
         reportFailure(error);
       })
       .finally(() => {
+        clearTimeout(release);
         if (loading.get(key) === call) loading.delete(key);
       });
   }

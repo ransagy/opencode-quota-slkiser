@@ -149,4 +149,29 @@ describe("TUI quota client with sessions from several folders", () => {
     expect(client.snapshot()).toMatchObject({ serverId: "server-Y", revision: 11 });
     stop();
   });
+
+  it("asks again once a call outlives its time limit without settling", async () => {
+    vi.useFakeTimers();
+    const { client, rpc, answer } = twoFolders();
+    const stop = client.start();
+
+    // OpenCode keeps this call open and never answers it.
+    client.watch("ses_Y1");
+    expect(rpc.snapshot).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(rpc.snapshot).toHaveBeenCalledTimes(1);
+
+    // The minute polls after the time limit ask again.
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(rpc.snapshot).toHaveBeenCalledTimes(2);
+    answer(1, snapshot("server-Y", 2, { sessionID: "ses_Y1" }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.snapshot("ses_Y1")).toMatchObject({ serverId: "server-Y", revision: 2 });
+
+    // The stuck call's late answer does not undo the newer one.
+    answer(0, snapshot("server-Y", 1, { sessionID: "ses_Y1" }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.snapshot("ses_Y1")).toMatchObject({ revision: 2 });
+    stop();
+  });
 });
