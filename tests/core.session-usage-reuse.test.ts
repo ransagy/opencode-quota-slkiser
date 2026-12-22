@@ -52,6 +52,14 @@ function openWriter(wal = false): DatabaseSync {
   return writer;
 }
 
+// On Windows, the first read of a database after a write can update its change time. Reading it
+// here first keeps that from looking like a write.
+function settleChangeTime(): void {
+  const reader = new DatabaseSync(databasePath, { readOnly: true });
+  reader.prepare("SELECT count(*) FROM session_message").get();
+  reader.close();
+}
+
 async function lastWriteMs(): Promise<number> {
   let newestNs = 0n;
   for (const file of [databasePath, `${databasePath}-wal`]) {
@@ -231,6 +239,7 @@ describe("session token reuse", () => {
     const database = openWriter(true);
     database.exec("UPDATE session_message SET data = json_set(data, '$.tokens.input', 11)");
     database.exec("PRAGMA wal_checkpoint(PASSIVE)");
+    settleChangeTime();
     const readPages = vi.spyOn(storage, "readUsageMessagePages");
     expect(await sessionUsage("ses_root", "current")).toMatchObject({ input: 14 });
     expect(await sessionUsage("ses_root", "current")).toMatchObject({ input: 14 });
@@ -248,6 +257,7 @@ describe("session token reuse", () => {
     writeHistory();
     const database = openWriter(true);
     database.exec("UPDATE session_message SET data = json_set(data, '$.tokens.input', 11)");
+    settleChangeTime();
     const readPages = vi.spyOn(storage, "readUsageMessagePages");
     const lastWrite = await lastWriteMs();
 
