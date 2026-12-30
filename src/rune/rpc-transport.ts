@@ -4,7 +4,7 @@ import { isRecord } from "../lib/json-guards.js";
 import { QUOTA_RPC_ID } from "../rpc.js";
 import type { RuneSignal, RuneEvent, RuneServer } from "./host-types.js";
 
-export type Scope = { directory?: string; sessionID?: string };
+export type Scope = { serverId?: string; directory?: string; sessionID?: string };
 type Method = Exclude<keyof QuotaRpcClient, "events">;
 
 function snapshotFor(value: unknown, scope: Scope): value is QuotaSnapshot {
@@ -18,15 +18,16 @@ function snapshotFor(value: unknown, scope: Scope): value is QuotaSnapshot {
   );
 }
 
-/** OnEvent allocates a host signal. Reuse each prefix across route and connection changes. */
+/** OnEvent allocates a host signal. Reuse each prefix per server across route and connection changes. */
 export function localEvents(server: RuneServer) {
   const signals = new Map<string, RuneSignal<RuneEvent>>();
   return (type: string, scope: Scope, receive: (data: Record<string, unknown>) => void) => {
     if (!scope.directory) return () => {};
-    const signal = signals.get(type) ?? server.OnEvent(type, { server: "local" });
-    signals.set(type, signal);
+    const key = JSON.stringify([scope.serverId, type]);
+    const signal = signals.get(key) ?? server.OnEvent(type, { server: scope.serverId });
+    signals.set(key, signal);
     const connection = signal.Connect((event) => {
-      if (event.serverId !== "local" || event.type !== type || !isRecord(event.data)) return;
+      if (event.serverId !== scope.serverId || event.type !== type || !isRecord(event.data)) return;
       // Session events identify the session, often with no folder at all. RPC changes
       // are folder-scoped. Reject conflicting locations even on a nested turn payload.
       const payload = event.data;
@@ -57,7 +58,7 @@ export function localClient(
 ) {
   async function call<T>(method: Method, input: unknown, options: QuotaRpcCallOptions): Promise<T> {
     const response = await server.RpcAsync(QUOTA_RPC_ID, method, input, {
-      server: "local",
+      server: scope.serverId,
       timeout: 60,
       ...(scope.directory ? { directory: scope.directory } : {}),
     });

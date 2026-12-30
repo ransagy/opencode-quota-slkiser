@@ -9,12 +9,12 @@ export type RuneServer = {
     method: string,
     input: unknown,
     options: {
-      server: "local";
+      server?: string;
       directory?: string;
       timeout: number;
     },
   ): Promise<{ ok: boolean; status: number; json?: unknown; error?: string }>;
-  OnEvent(prefix: string, options: { server: "local" }): RuneSignal<RuneEvent>;
+  OnEvent(prefix: string, options?: { server?: string }): RuneSignal<RuneEvent>;
   Connected: RuneSignal<boolean>;
 };
 export type RuneContribution = { Refresh(): void; Withdraw(): void };

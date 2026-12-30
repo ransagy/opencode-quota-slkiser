@@ -15,11 +15,6 @@ const plugin: {
   defineWindow(setup: (ctx: RuneContext) => void): object;
 } = require("@opencode/plugin");
 
-// Window slots expose the raw server key, while services normally call it "local".
-function isLocal(key: string | null | undefined) {
-  return key == null || key === "local" || key === "sidecar";
-}
-
 function routeKey(session: RuneSession | null) {
   return session ? JSON.stringify([session.serverId, session.directory, session.id]) : "home";
 }
@@ -44,7 +39,8 @@ export default plugin.defineWindow((ctx) => {
   const dialog = ctx.GetService("Dialog");
   const listen = localEvents(server);
   let windowState: WindowState = { state: "offline" };
-  let localDirectory: string | undefined;
+  let workspaceServer: string | undefined;
+  let workspaceDirectory: string | undefined;
   let version = 0;
   const contributions: RuneContribution[] = [];
   function invalidate() {
@@ -59,7 +55,7 @@ export default plugin.defineWindow((ctx) => {
     const session = sessions.Routed();
     if (routeKey(session) !== windowState.key) return;
     if (props) {
-      if (!isLocal(props.server) || !isLocal(session?.serverId)) return;
+      if (session && props.server !== undefined && props.server !== session.serverId) return;
       if ((props.sessionId || undefined) !== session?.id) return;
       // Home and draft slots can name a selected project without a routed session.
       if (session && props.directory && props.directory !== session.directory) return;
@@ -77,15 +73,29 @@ export default plugin.defineWindow((ctx) => {
     const previousTab = previous && dialog.IsOpen("quota") ? previous.dialog.tab() : "limits";
     const toasts = windowState.state === "watching" ? windowState.toasts : createWindowToasts(ctx);
     if (windowState.state === "watching") windowState.stop();
-    // Settings has no routed session. Keep the local workspace for every RPC, but
-    // stop listening for turns and never attach another session's tokens or model.
+    // Settings has no routed session. Keep the current server's workspace for every
+    // RPC, but stop listening for turns and never attach another session's tokens or model.
     let scope: Scope = {};
-    if (session && isLocal(session.serverId) && session.directory) {
-      localDirectory = session.directory;
-      scope = { directory: localDirectory, sessionID: session.id };
-    } else if (!session && isLocal(servers.Current())) {
-      localDirectory ??= ctx.GetService("Composer")?.Directory() || undefined;
-      if (localDirectory) scope = { directory: localDirectory };
+    if (session && session.directory) {
+      workspaceServer = session.serverId;
+      workspaceDirectory = session.directory;
+      scope = {
+        serverId: session.serverId,
+        directory: workspaceDirectory,
+        sessionID: session.id,
+      };
+    } else {
+      const currentServer = servers.Current();
+      if (currentServer) {
+        if (workspaceServer !== currentServer) {
+          workspaceServer = currentServer;
+          workspaceDirectory = undefined;
+        }
+        workspaceDirectory ??= ctx.GetService("Composer")?.Directory() || undefined;
+        scope = workspaceDirectory
+          ? { serverId: currentServer, directory: workspaceDirectory }
+          : { serverId: currentServer };
+      }
     }
     const { directory, sessionID } = scope;
     const initial =
@@ -227,7 +237,6 @@ export default plugin.defineWindow((ctx) => {
     sessions.Changed.Connect(route),
     server.Connected.Connect((online) => {
       // Connected follows the active server, including remote sessions and drafts.
-      if (!isLocal(servers.Current()) || !isLocal(sessions.Routed()?.serverId)) return;
       if (online) connect();
       else if (windowState.state === "watching") {
         windowState.stop();

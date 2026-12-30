@@ -162,7 +162,10 @@ export function host(
   const updated = signal<RuneSession>();
   const connected = signal<boolean>();
   const disposing = signal();
-  const events = new Map<string, ReturnType<typeof signal<RuneEvent>>>();
+  const events = new Map<
+    string,
+    { type: string; server?: string; channel: ReturnType<typeof signal<RuneEvent>> }
+  >();
   const calls: Call[] = [];
   const compact = vi.fn();
   const side = {
@@ -198,10 +201,11 @@ export function host(
     Server: {
       Connected: connected,
       OnEvent(type, options) {
-        expect(options).toEqual({ server: "local" });
+        if (options !== undefined) expect(Object.keys(options)).toEqual(["server"]);
+        const key = JSON.stringify([options?.server, type]);
         const next = signal<RuneEvent>();
-        expect(events.has(type)).toBe(false);
-        events.set(type, next);
+        expect(events.has(key)).toBe(false);
+        events.set(key, { type, server: options?.server, channel: next });
         return next;
       },
       RpcAsync(id, method, input, options) {
@@ -361,7 +365,9 @@ export function host(
   );
   module.exports.setup(ctx);
   function emit(type: string, data: Record<string, unknown>, overrides: Partial<RuneEvent> = {}) {
-    for (const [prefix, channel] of events) {
+    const serverId = overrides.serverId ?? "local";
+    for (const { type: prefix, server, channel } of events.values()) {
+      if (server !== undefined && server !== serverId) continue;
       if (type.startsWith(prefix)) channel.emit({ type, data, serverId: "local", ...overrides });
     }
   }
@@ -414,10 +420,13 @@ export function host(
       routed.emit(next ?? undefined);
     },
     listeners: () =>
-      [routed, updated, connected, disposing, ...events.values()].reduce(
-        (n, item) => n + item.size(),
-        0,
-      ),
+      [
+        routed,
+        updated,
+        connected,
+        disposing,
+        ...[...events.values()].map((event) => event.channel),
+      ].reduce((n, item) => n + item.size(), 0),
     dispose: () => disposing.emit(),
   };
 }
